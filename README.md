@@ -1,13 +1,11 @@
-# Q12H — lossless storage for bf16 weights, and a per-device Vulkan dispatch fix
+# Q12H, Q11B & Q12KV — lossless bf16 storage for weights and KV cache, plus Vulkan dispatch fixes
 
-Two separate pieces of work on top of [llama.cpp](https://github.com/ggml-org/llama.cpp)
-(upstream `6050b467c`). They are independent; the second is useful on its own.
+Pieces of work on top of [llama.cpp](https://github.com/ggml-org/llama.cpp). See [SPEC.md](./SPEC.md) for the exact C/GLSL struct layouts and [tools/pack_lossless_bf16.py](./tools/pack_lossless_bf16.py) for the standalone streaming BF16 -> Q11B/Q12H GGUF packer.
 
-1. **`GGML_TYPE_Q12H`** — a *lossless* GGUF type for bf16 weights. Every weight
-   decodes to the exact bits it was stored from. 0.805× the size of bf16.
-2. **A per-device `mul_mat_vec_max_cols`** — upstream fixes this at 8 for every
-   device. On an Intel Arc B60 that costs **3.7× token-generation throughput**
-   above 8 concurrent sequences. The correct value is *inverted* between vendors.
+1. **`GGML_TYPE_Q12H` (`12.875 bpw`)** — a *lossless* GGUF type for bf16 weights (`412 B / 256` weights, `0.805×` bf16). Every weight decodes to the exact bits it was stored from.
+2. **`GGML_TYPE_Q11B` (`11.625 bpw`)** — a *lossless* 3-bit bitplane + slice-shared escape-pool type for bf16 weights and MoE expert slices (`372 B / 256` weights, `0.727×` bf16).
+3. **`GGML_TYPE_Q12KV` (`13.000 bpw`)** — live FlashAttention KV-cache storage (`52 B / 32` elements, `0.8125×` bf16, `-ctk q12kv -ctv q12kv`).
+4. **Vulkan multi-column (`NUM_COLS`) & speculative grammar fixes** — per-device `mmv_max_cols`, hoisting `dequantize4()` outside `for (j < NUM_COLS)` in `mul_mat_vec.comp` (`5.65×` at `batch=8`), and filtering zero-probability logits before CPU grammar rejection during speculative decoding (`5.24×` on `248K`-vocab tool calling).
 
 ---
 
@@ -178,16 +176,17 @@ rather than proposed as part of this patch.
 ## Layout
 
 ```
-patches/   the series, applies to llama.cpp 6050b467c
+SPEC.md    binary layout of Q12H (412 B), Q11B (372 B), and Q12KV (52 B) + whole-model 0-bit-diff proofs
+tools/     pack_lossless_bf16.py — standalone HTTP-Range / local BF16 -> Q11B/Q12H streaming packer
+patches/   0001..0012 (against llama.cpp 6050b467c) + 0013..0015 (Q11B, Q12KV FlashAttention, NUM_COLS hoist, speculative grammar fix)
 bench/     the measurement scripts
 results/   their raw output
 ```
 
 ## Hardware
 
-2× Intel Arc Pro B60 (24 GB, Vulkan, KHR_coopmat) and an NVIDIA RTX 3070
-(8 GB, NV_coopmat2, driver 581.95), Windows 11. CPU references via
-`GGML_DISABLE_VULKAN=1`.
+Intel Arc Pro B65 (32 GB) + 2× Intel Arc Pro B60 (24 GB, Vulkan, KHR_coopmat) and an NVIDIA RTX 3070
+(8 GB, NV_coopmat2, driver 581.95). CPU references via `GGML_DISABLE_VULKAN=1`.
 
 ## Caveats
 
