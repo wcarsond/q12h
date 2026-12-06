@@ -104,7 +104,7 @@ typedef struct {
 - Attention head dimensions (`64`, `128`, `256`) require `QK <= 32` so every single-token `copy_to_quant` KV-cache write is self-contained inside one head row.
 - **4-Bit Code Assignment:**
   - `0..13`: `exp8 = e_base - code` (**`16,384×` lossless dynamic range** within 32 elements!).
-  - `14`: Exact `0.0` (or optional sub-`RELOM` horizon zeroing when `e_base - exp > 13` and all `3` escape slots are full).
+  - `14`: Exact `0.0` (or optional sub-`RELOM` — Relative Order of Magnitude — horizon zeroing when `e_base - exp > 13` and all `3` escape slots are full).
   - `15`: Full 8-bit lossless outlier exponent fetched from `esc[rank]`, where `rank = bitCount(esc_mask_before_j)`.
 - Wired directly into Vulkan `copy_to_quant.comp`, `flash_attn.comp`, and split-KV `flash_attn_decode_phase_1.comp` (`-ctk q12kv -ctv q12kv`).
 
