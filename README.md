@@ -5,7 +5,9 @@ Pieces of work on top of [llama.cpp](https://github.com/ggml-org/llama.cpp). See
 1. **`GGML_TYPE_Q12H` (`12.875 bpw`)** — a *lossless* GGUF type for bf16 weights (`412 B / 256` weights, `0.805×` bf16). Every weight decodes to the exact bits it was stored from.
 2. **`GGML_TYPE_Q11B` (`11.625 bpw`)** — a *lossless* 3-bit bitplane + slice-shared escape-pool type for bf16 weights and MoE expert slices (`372 B / 256` weights, `0.727×` bf16).
 3. **`GGML_TYPE_Q12KV` (`13.000 bpw`)** — live FlashAttention KV-cache storage (`52 B / 32` elements, `0.8125×` bf16, `-ctk q12kv -ctv q12kv`).
-4. **Vulkan multi-column (`NUM_COLS`) & speculative grammar fixes** — per-device `mmv_max_cols`, hoisting `dequantize4()` outside `for (j < NUM_COLS)` in `mul_mat_vec.comp` (`5.65×` at `batch=8`), and filtering zero-probability logits before CPU grammar rejection during speculative decoding (`5.24×` on `248K`-vocab tool calling).
+5. **Vulkan multi-column (`NUM_COLS`) & speculative grammar fixes** — per-device `mmv_max_cols`, hoisting `dequantize4()` outside `for (j < NUM_COLS)` in `mul_mat_vec.comp` (`5.65×` at `batch=8`), and filtering zero-probability logits before CPU grammar rejection during speculative decoding (`5.24×` on `248K`-vocab tool calling).
+
+> **Plain-English Intuition (`@wcarsond`):** *"Most of the complex math comes from not knowing the exponents ahead of time. We sort/group the weights by exponents, consider the maximum precision of impact so we can terminate on a horizon early, and while the total number of savable bits is driven by model entropy, real testing shows a consistent 10–20%+ VRAM reduction by utilizing fewer bits at zero expense of precision."*
 
 ---
 
