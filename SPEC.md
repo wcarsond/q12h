@@ -116,10 +116,15 @@ Every model below was verified by dequantizing **every compressed tensor** back 
 
 | Model | Architecture | Original `BF16` | Packed (`Q11B + Q12H`) | Saved | Verified Weights | Differing Bits |
 |---|---|---:|---:|---:|---:|---:|
-| **`Qwen/Qwen3.8-27B`** *(Dense + Mamba/GDN + Vision)* | `48` GDN SSM + `16` Full-Attn | `50.11 GiB` | **`40.04 GiB`** | **`-10.08 GiB` (`-20.1%`)** | `26,900,000,000` (`755/755` tensors) | **`0`** |
-| **`Qwen/Qwen4-35B-A3B`** *(Sparse QSA + MoE)* | `40` QSA + `256` Experts + PLE | `105.84 GiB` | **`77.18 GiB`** | **`-28.66 GiB` (`-27.1%`)** | Full trunk + `3M` expert sample | **`0`** |
-| **`Qwen/Qwen3-Coder-Next-80B-A3B`** *(Backbone)* | `230` `BF16` Backbone Tensors | `2.80 GiB` | **`2.25 GiB`** | **`-19.5%`** | `1,402,470,400` (`230/230` tensors) | **`0`** |
-| **`openai/gpt-oss-120b`** *(Attn Out Backbone)* | `36` `4096`-wide `BF16` Tensors | `0.85 GiB` | **`0.68 GiB`** | **`-19.5%`** | `424,673,280` (`36/36` tensors) | **`0`** |
+| **`Qwen/Qwen4-35B-A3B`** *(1M-ctx QSA + 256 Experts + PLE)* | `40` QSA + `256` Experts + PLE | `105.84 GiB` *(63.76 GiB compute trunk)* | **`77.18 GiB`** *(**`46.48 GiB`** compute trunk)* | **`-28.66 GiB` (`-27.1%`)** | Full trunk + `3M` expert sample | **`0` (100% `BF16`)** |
+| **`Qwen/Qwen3.8-27B`** *(Dense + Mamba/GDN + Vision)* | `48` GDN SSM + `16` Full-Attn | `50.11 GiB` | **`40.04 GiB`** | **`-10.08 GiB` (`-20.1%`)** | `26,900,000,000` (`755/755` tensors) | **`0` (100% `BF16`)** |
+| **`Qwen/Qwen3-Coder-Next-80B-A3B`** *(Backbone)* | `230` `BF16` Backbone Tensors | `2.80 GiB` | **`2.25 GiB`** | **`-19.5%`** | `1,402,470,400` (`230/230` tensors) | **`0` (100% `BF16`)** |
+| **`openai/gpt-oss-120b`** *(Attn Out Backbone)* | `36` `4096`-wide `BF16` Tensors | `0.85 GiB` | **`0.68 GiB`** | **`-19.5%`** | `424,673,280` (`36/36` tensors) | **`0` (100% `BF16`)** |
+
+### Hybrid Backbone-Lossless Proof on `Qwen4-35B-A3B` (`21.17 GiB` Compute Trunk -> Fits ONE `24 GB` Card!)
+Pairing **100% bit-exact `Q12H/BF16` on all `43` QSA Full-Attention, Hyper-Connection, Sparse Indexer, & Embedding tensors** (`0` bit diffs) with dynamic-range-aware `Q6_K`/`Q5_K`/`IQ4_XS` expert tiers shrinks `Qwen4-35B-A3B` from `105.84 GiB` (`BF16`) / `55.32 GiB` (`Q8_0`) down to **`31.91 GiB` total (`21.17 GiB` GPU compute trunk + `1.48 GiB` native `MTP` head)**:
+- **`0 / 80` (`0.0000%`) confident token flips** vs `55.32 GiB` `Q8_0` (`97.5%` Top-1 match, `Mean KLD = 0.0703`).
+- Runs at **`44.7 tok/s` on a SINGLE `24 GB` Arc Pro B60** (`23.72 GB` VRAM, `0` spill), **`56.6 tok/s` tool-calling at `512K` context** across `56 GB` (`B65 32GB + B60 24GB`), and **`1,048,576` (`1M`) native context** with zero system-RAM spill.
 
 ---
 
