@@ -39,6 +39,9 @@ class Traits(ctypes.Structure):
 
 
 def load_ggml_base(lib_path: str):
+    # A tensor with too many outliers does not fit Q11B, and the library aborts the process for it by default.
+    # Let it continue: every tensor is compared bit for bit after packing, so one that does not fit goes to Q12H.
+    os.environ["GGML_Q11B_ALLOW_SNAP"] = "1"
     lib_dir = str(pathlib.Path(lib_path).resolve().parent)
     os.environ["PATH"] = lib_dir + os.pathsep + os.environ.get("PATH", "")
     dll = ctypes.CDLL(lib_path)

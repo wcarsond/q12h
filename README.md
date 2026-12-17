@@ -181,9 +181,32 @@ rather than proposed as part of this patch.
 SPEC.md    binary layout of Q12H (412 B), Q11B (372 B), and Q12KV (52 B) + whole-model 0-bit-diff proofs
 tools/     pack_lossless_bf16.py — standalone HTTP-Range / local BF16 -> Q11B/Q12H streaming packer
 patches/   0001..0012 (against llama.cpp 6050b467c) + 0013..0015 (Q11B, Q12KV FlashAttention, NUM_COLS hoist, speculative grammar fix)
+           + 0016 (Q12H fixes, 2026-12-16)
 bench/     the measurement scripts
 results/   their raw output
 ```
+
+## Apply the patches
+
+```
+git clone -c core.autocrlf=false https://github.com/ggml-org/llama.cpp
+cd llama.cpp
+git checkout 6050b467c
+git am ../q12h/patches/*.patch
+```
+
+`core.autocrlf=false` matters on Windows: with Git's default line-ending conversion, patch 0001 does not apply.
+
+## Fixed on 2026-12-16
+
+If you used this repo before that date, update it and **pack your Q12H files again**: the way empty exception slots are marked has changed.
+
+- Q12H weights gave garbage on Vulkan ("GGGG..."). CPU output was right. Thanks to
+  [JoKunGz007](https://github.com/JoKunGz007/local-llm) for finding the cause.
+- An outlier at position 255 of a block came back wrong. The packer checks every weight, so it kept such a tensor in bf16.
+- A very large weight tensor could stop with an assert on Vulkan.
+- The packer stopped when a tensor did not fit Q11B. It now uses Q12H for that tensor.
+- Patches 0013 to 0015 were saved as UTF-16 and needed unpublished code. They now apply with `git am`.
 
 ## Hardware
 
@@ -192,6 +215,9 @@ Intel Arc Pro B65 (32 GB) + 2× Intel Arc Pro B60 (24 GB, Vulkan, KHR_coopmat) a
 
 ## Caveats
 
+- These formats rest on an observation, not a law: in the trained models tested so far, the exponents within a block take few distinct values.
+  Where a block breaks that pattern, the exception slots cover it, and a tensor that still does not fit stays in bf16. What makes a file
+  lossless is the packer's bit-for-bit check of every weight, not the pattern.
 - Perplexity at 16 chunks carries roughly ±0.48 confidence; the claim is that
   Q12H matches bf16 and the CPU **to four decimals on the same run**, not that
   perplexity is known to that precision.

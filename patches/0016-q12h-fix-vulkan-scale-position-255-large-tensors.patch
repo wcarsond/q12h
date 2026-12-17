@@ -1,0 +1,338 @@
+From b59c82ea88f62031abdf0634edbeb3822f7b032a Mon Sep 17 00:00:00 2001
+From: Carson Daniel <wcarsond@gmail.com>
+Date: Wed, 16 Dec 2026 21:05:13 -0500
+Subject: [PATCH] q12h: fix Vulkan mat-vec scale, exceptions at position 255,
+ and large tensors
+
+- mul_mat_vec: the path that decodes weights once per NUM_COLS (patch 0014)
+  did not apply get_dm(), so shift-offset blocks lost their 2^(base-134)
+  scale and models printed one token forever. dequantize now builds the
+  exponent directly and needs no scale.
+- An empty exception slot was marked by position 0xFF, which is also the
+  legal position 255, so an outlier there came back wrong. The marker is
+  now the value 0xFFFF, as SPEC.md describes.
+- A weight tensor larger than one dispatch allows hit an assert. It is now
+  dequantized in chunks.
+
+This changes the meaning of the exception slots: Q12H files packed before
+this patch have to be packed again.
+
+test-backend-ops MUL_MAT type_a=q12h on an Arc Pro B60: 2/13 before,
+13/13 after.
+
+Reported by JoKunGz007.
+---
+ ggml/src/ggml-common.h                        |  7 +-
+ ggml/src/ggml-cpu/quants.c                    |  5 +-
+ ggml/src/ggml-quants.c                        | 12 +--
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 20 ++++-
+ .../vulkan-shaders/dequant_funcs.glsl         | 89 +++++++++----------
+ .../vulkan-shaders/dequant_q12h.comp          |  3 +-
+ .../src/ggml-vulkan/vulkan-shaders/types.glsl |  4 +-
+ 7 files changed, 77 insertions(+), 63 deletions(-)
+
+diff --git a/ggml/src/ggml-common.h b/ggml/src/ggml-common.h
+index a8172904b..ac596b2a2 100644
+--- a/ggml/src/ggml-common.h
++++ b/ggml/src/ggml-common.h
+@@ -193,8 +193,8 @@ static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 b
+ 
+ // Q12H: lossless 12.875-bit storage for bf16 weights, block-local.
+ //   lut[16]  - the block's 16 most frequent bf16 exponent bytes
+-//   epos[4]  - exception positions (0..255), 0xFF = empty slot
+-//   eval[4]  - exception values, raw bf16 bit patterns
++//   epos[4]  - exception positions (0..255, every value legal)
++//   eval[4]  - exception values, raw bf16 bit patterns; 0xFFFF = empty slot
+ //   nib[128] - 4-bit LUT indices, two per byte, even index in low nibble
+ //   sm[256]  - sign(1) << 7 | mantissa(7) per weight
+ // Dequant: u16 = (sm>>7)<<15 | lut[nib]<<7 | (sm&0x7F); then <=4 overwrites
+@@ -220,6 +220,9 @@ typedef struct {
+     uint8_t  sm[QK12H];
+ } block_q12h;
+ static_assert(sizeof(block_q12h) == 16 + 4 + 8 + QK12H/2 + QK12H, "wrong q12h block size/padding");
++// An exception slot is empty when its VALUE is 0xFFFF, a NaN that no weight can be. The position cannot carry the
++// marker: 255 is a legal position. Slots are filled in order, so the first empty one ends the list.
++#define Q12H_SLOT_EMPTY 0xFFFF
+ 
+ // Q11B: lossless 11.625-bit storage for bf16 weights (256 weights / 372 bytes).
+ // Uses a 3-bit Shift-7 window [e_top-6 .. e_top] (codes 0..6) with code 7 as an in-band escape
+diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
+index 4c4ed6498..a284f20ae 100644
+--- a/ggml/src/ggml-cpu/quants.c
++++ b/ggml/src/ggml-cpu/quants.c
+@@ -235,9 +235,10 @@ void ggml_vec_dot_q12h_f32(int n, float * GGML_RESTRICT s, size_t bs, const void
+                 memcpy(&xb[j], &u, sizeof(float));
+             }
+             for (int t = 0; t < 4; t++) {
++                const uint16_t v = x[i].eval[t];
++                if (v == Q12H_SLOT_EMPTY) break;
+                 const uint8_t p = x[i].epos[t];
+-                if (p == 0xFF) break;
+-                const uint32_t u = (uint32_t)x[i].eval[t] << 16;
++                const uint32_t u = (uint32_t)v << 16;
+                 memcpy(&xb[p], &u, sizeof(float));
+             }
+         }
+diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
+index e30c3087a..9187a66f6 100644
+--- a/ggml/src/ggml-quants.c
++++ b/ggml/src/ggml-quants.c
+@@ -119,7 +119,7 @@ void quantize_row_q12h_ref(const float * GGML_RESTRICT x, block_q12h * GGML_REST
+             y[i].lut[0] = Q12H_MODE_SHIFT;       // a LUT-mode block can never hold this
+             y[i].lut[1] = (uint8_t)emin;
+             for (int s = 2; s < 16; s++) y[i].lut[s] = 0;
+-            for (int s = 0; s < 4; s++) { y[i].epos[s] = 0xFF; y[i].eval[s] = 0; }
++            for (int s = 0; s < 4; s++) { y[i].epos[s] = 0; y[i].eval[s] = Q12H_SLOT_EMPTY; }
+             for (int j = 0; j < QK12H; j++) {
+                 const uint8_t off = (uint8_t)(((bits[j] >> 7) & 0xFF) - emin);
+                 if (j & 1) y[i].nib[j >> 1] |= (uint8_t)(off << 4);
+@@ -149,12 +149,13 @@ void quantize_row_q12h_ref(const float * GGML_RESTRICT x, block_q12h * GGML_REST
+         // it. It only could for an inf/nan weight, which ggml rejects anyway.
+         GGML_ASSERT(y[i].lut[0] != Q12H_MODE_SHIFT && "q12h: inf/nan exponent in a LUT-mode block");
+         int ne = 0;
+-        for (int s = 0; s < 4; s++) { y[i].epos[s] = 0xFF; y[i].eval[s] = 0; }
++        for (int s = 0; s < 4; s++) { y[i].epos[s] = 0; y[i].eval[s] = Q12H_SLOT_EMPTY; }
+         for (int j = 0; j < QK12H; j++) {
+             const uint8_t e  = (bits[j] >> 7) & 0xFF;
+             uint8_t       ix = inv[e];
+             if (ix == 0xFF) {             // not in top-16: exception slot
+                 GGML_ASSERT(ne < 4 && "q12h: block needs >4 exception slots");
++                GGML_ASSERT(bits[j] != Q12H_SLOT_EMPTY && "q12h: nan weight in an exception slot");
+                 y[i].epos[ne] = (uint8_t)j;
+                 y[i].eval[ne] = bits[j];
+                 ne++;
+@@ -191,9 +192,10 @@ void dequantize_row_q12h(const block_q12h * GGML_RESTRICT x, float * GGML_RESTRI
+             memcpy(&y[i*QK12H + j], &u, sizeof(float));
+         }
+         for (int s = 0; s < 4; s++) {
++            const uint16_t v = x[i].eval[s];
++            if (v == Q12H_SLOT_EMPTY) break;
+             const uint8_t p = x[i].epos[s];
+-            if (p == 0xFF) break;
+-            const uint32_t u = (uint32_t)x[i].eval[s] << 16;
++            const uint32_t u = (uint32_t)v << 16;
+             memcpy(&y[i*QK12H + p], &u, sizeof(float));
+         }
+     }
+@@ -5924,7 +5926,7 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
+                         }
+                     }
+                     for (int s = 0; s < 4; ++s) {
+-                        if (q[i].epos[s] == 0xFF) {
++                        if (q[i].eval[s] == Q12H_SLOT_EMPTY) {
+                             break;
+                         }
+                         if (((q[i].eval[s] >> 7) & 0xFF) == 0xFF) {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 7e1c66c43..c71cd44bd 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -6620,7 +6620,10 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+ 
+         // Request descriptor sets
+         if (qx_needs_dequant) {
+-            ggml_pipeline_request_descriptor_sets(ctx, to_fp16_vk_0, 1);
++            // one set per dequant chunk, see the dispatch below; 1 for every tensor that fits one dispatch
++            const uint64_t max_x = (uint64_t)ctx->device->properties.limits.maxComputeWorkGroupCount[0] * to_fp16_vk_0->wg_denoms[0];
++            const uint64_t chunk = (max_x / 16384) * 16384;
++            ggml_pipeline_request_descriptor_sets(ctx, to_fp16_vk_0, (uint32_t)CEIL_DIV((uint64_t)x_ne, chunk));
+         }
+         if (qy_needs_dequant) {
+             ggml_pipeline_request_descriptor_sets(ctx, to_fp16_vk_1, 1);
+@@ -6680,8 +6683,19 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+     if (x_non_contig) {
+         ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_0, src0, ggml_vk_subbuffer(ctx, d_Qx, qx_buf_offset), ggml_vk_subbuffer(ctx, d_X, 0));
+     } else if (qx_needs_dequant) {
+-        const std::vector<uint32_t> pc = { (uint32_t)ne01, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)(ggml_nelements(src0)) };
+-        ggml_vk_dispatch_pipeline(ctx, subctx, to_fp16_vk_0, { vk_subbuffer{ d_Qx, qx_buf_offset, qx_sz }, vk_subbuffer{ d_X, 0, x_sz } }, pc, { (uint32_t)(x_ne), 1, 1});
++        // One dispatch covers at most maxComputeWorkGroupCount[0] * wg_denoms[0] elements, and a large output.weight has more.
++        // 16384 elements is a multiple of every block size and storage-buffer offset alignment.
++        const uint64_t max_x = (uint64_t)ctx->device->properties.limits.maxComputeWorkGroupCount[0] * to_fp16_vk_0->wg_denoms[0];
++        const uint64_t chunk = (max_x / 16384) * 16384;
++        const uint64_t blk   = ggml_blck_size(src0->type);
++        const uint64_t blkb  = ggml_type_size(src0->type);
++        for (uint64_t base = 0; base < (uint64_t)x_ne; base += chunk) {
++            const uint32_t n = (uint32_t)std::min<uint64_t>(chunk, (uint64_t)x_ne - base);
++            const std::vector<uint32_t> pc = { (uint32_t)ne01, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne10, n };
++            ggml_vk_dispatch_pipeline(ctx, subctx, to_fp16_vk_0,
++                { vk_subbuffer{ d_Qx, qx_buf_offset + base / blk * blkb, (uint64_t)n / blk * blkb },
++                  vk_subbuffer{ d_X, base * sizeof(ggml_fp16_t), (uint64_t)n * sizeof(ggml_fp16_t) } }, pc, { n, 1, 1});
++        }
+         ggml_vk_sync_buffers(ctx, subctx);
+     }
+     if (y_needs_reformat) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl
+index 70956a218..4e046092d 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl
+@@ -545,22 +545,26 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+ #endif
+ 
+ #if defined(DATA_A_Q12H)
+-// Apply the block's exception slots to weight j. The slots are filled in order and
+-// 0xFF terminates the list, so the scan breaks there exactly like
+-// dequantize_row_q12h() on the CPU does. All four slots empty reads as 0xFFFFFFFF,
++// Apply the block's exception slots to weight j. The slots are filled in order and an
++// empty slot carries the VALUE 0xFFFF (Q12H_SLOT_EMPTY, a NaN no weight can be), so the
++// scan breaks there exactly like dequantize_row_q12h() on the CPU does. The position
++// byte carries no marker: 0xFF is the legal position 255. Slot 0 empty means all empty,
+ // which is the common case by far and is uniform across the whole block.
++bool q12h_no_except(uint ibi) {
++    return (data_a_packed32[ibi].eval[0] & 0xFFFFu) == 0xFFFFu;
++}
+ uint q12h_except(uint ibi, uint j, uint bits) {
+-    const uint ep = data_a_packed32[ibi].epos;
+-    if (ep == 0xFFFFFFFF) {
++    if (q12h_no_except(ibi)) {
+         return bits;
+     }
++    const uint ep = data_a_packed32[ibi].epos;
+     for (uint s = 0; s < 4; ++s) {
+-        const uint p = (ep >> (8 * s)) & 0xFF;
+-        if (p == 0xFF) {
++        const uint v = uint(data_a[ibi].eval[s]);
++        if (v == 0xFFFFu) {
+             break;
+         }
+-        if (p == j) {
+-            bits = uint(data_a[ibi].eval[s]);
++        if (((ep >> (8 * s)) & 0xFF) == j) {
++            bits = v;
+         }
+     }
+     return bits;
+@@ -573,15 +577,17 @@ bool q12h_is_shift(uint ibi) {
+     return uint(data_a[ibi].lut[0]) == 0xFF;
+ }
+ 
+-// sign(1) << 15 | lut[nibble] << 7 | mantissa(7); bf16 -> f32 is a 16-bit left shift
++// sign(1) << 15 | exp << 7 | mantissa(7); bf16 -> f32 is a 16-bit left shift.
++// In shift mode (lut[0] == 0xFF), exp = lut[1] + ix directly in the IEEE-754 exponent field:
++// no int-to-float conversion and no per-block get_dm scale multiply.
+ float q12h_dequant1(uint ibi, uint j) {
+-    const uint sm = uint(data_a[ibi].sm[j]);
+-    const uint nb = uint(data_a[ibi].nib[j >> 1]);
+-    const uint ix = ((j & 1) != 0) ? (nb >> 4) : (nb & 0xF);
+-    if (q12h_is_shift(ibi)) {
+-        // ((128+m) << offset), signed; the 2^(base-134) scale comes from get_dm
+-        const float mag = float((128 + (sm & 0x7F)) << ix);
+-        return (sm & 0x80) != 0 ? -mag : mag;
++    const uint sm    = uint(data_a[ibi].sm[j]);
++    const uint nb    = uint(data_a[ibi].nib[j >> 1]);
++    const uint ix    = ((j & 1) != 0) ? (nb >> 4) : (nb & 0xF);
++    const uint lut01 = uint(data_a_packed16[ibi].lut[0]);
++    if ((lut01 & 0xFFu) == 0xFFu) {
++        const uint emin = lut01 >> 8;
++        return uintBitsToFloat(((sm & 0x80u) << 24) | ((emin + ix) << 23) | ((sm & 0x7Fu) << 16));
+     }
+     uint bits = ((sm & 0x80) << 8) | (uint(data_a[ibi].lut[ix]) << 7) | (sm & 0x7F);
+     bits = q12h_except(ibi, j, bits);
+@@ -592,14 +598,15 @@ FLOAT_TYPE dequantize1(uint ib, uint iqs, uint a_offset) {
+ }
+ // iqs must be even: one 16-bit sm load and one nibble byte cover both weights
+ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+-    const uint ibi = a_offset + ib;
+-    const uint sm2 = uint(data_a_packed16[ibi].sm[iqs >> 1]);
+-    const uint nb  = uint(data_a[ibi].nib[iqs >> 1]);
+-    const uvec2 s  = uvec2(sm2, sm2 >> 8) & 0xFF;
+-    const uvec2 ix = uvec2(nb, nb >> 4)   & 0xF;
+-    if (q12h_is_shift(ibi)) {
+-        const uvec2 mag = floatBitsToUint(vec2((128 + (s & 0x7F)) << ix));
+-        return uintBitsToFloat(mag | ((s & 0x80) << 24));
++    const uint  ibi   = a_offset + ib;
++    const uint  sm2   = uint(data_a_packed16[ibi].sm[iqs >> 1]);
++    const uint  nb    = uint(data_a[ibi].nib[iqs >> 1]);
++    const uvec2 s     = uvec2(sm2, sm2 >> 8) & 0xFF;
++    const uvec2 ix    = uvec2(nb, nb >> 4)   & 0xF;
++    const uint  lut01 = uint(data_a_packed16[ibi].lut[0]);
++    if ((lut01 & 0xFFu) == 0xFFu) {
++        const uint emin = lut01 >> 8;
++        return uintBitsToFloat(((s & 0x80u) << 24) | ((emin + ix) << 23) | ((s & 0x7Fu) << 16));
+     }
+     uint b0 = ((s.x & 0x80) << 8) | (uint(data_a[ibi].lut[ix.x]) << 7) | (s.x & 0x7F);
+     uint b1 = ((s.y & 0x80) << 8) | (uint(data_a[ibi].lut[ix.y]) << 7) | (s.y & 0x7F);
+@@ -610,26 +617,22 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+ // iqs must be a multiple of 4: one 32-bit sm load and one 16-bit nibble load cover
+ // all four weights, which is what makes this worth doing on a byte-load-shy GPU
+ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+-    const uint ibi = a_offset + ib;
+-    const uint  sm4 = data_a_packed32[ibi].sm[iqs >> 2];
+-    const uint  nb2 = uint(data_a_packed16[ibi].nib[iqs >> 2]);
+-    const uvec4 s   = uvec4(sm4, sm4 >> 8, sm4 >> 16, sm4 >> 24) & 0xFF;
+-    const uvec4 ix  = uvec4(nb2, nb2 >> 4, nb2 >>  8, nb2 >> 12) & 0xF;
+-    if (q12h_is_shift(ibi)) {
+-        // The whole point of v2: an integer shift instead of four lut[] gathers.
+-        // The sign is OR'd straight into bit 31 (sm bit 7 << 24) rather than
+-        // selected - in GLSL `uvec4 != uvec4` collapses to a SCALAR bool, so a
+-        // mix()/bvec4 selector would negate all four lanes whenever any one of
+-        // them was negative. The 2^(base-134) scale comes out through get_dm.
+-        const uvec4 mag = floatBitsToUint(vec4((128 + (s & 0x7F)) << ix));
+-        return uintBitsToFloat(mag | ((s & 0x80) << 24));
++    const uint  ibi   = a_offset + ib;
++    const uint  sm4   = data_a_packed32[ibi].sm[iqs >> 2];
++    const uint  nb2   = uint(data_a_packed16[ibi].nib[iqs >> 2]);
++    const uvec4 s     = uvec4(sm4, sm4 >> 8, sm4 >> 16, sm4 >> 24) & 0xFF;
++    const uvec4 ix    = uvec4(nb2, nb2 >> 4, nb2 >>  8, nb2 >> 12) & 0xF;
++    const uint  lut01 = uint(data_a_packed16[ibi].lut[0]);
++    if ((lut01 & 0xFFu) == 0xFFu) {
++        const uint emin = lut01 >> 8;
++        return uintBitsToFloat(((s & 0x80u) << 24) | ((emin + ix) << 23) | ((s & 0x7Fu) << 16));
+     }
+     uvec4 b = ((s & 0x80) << 8) | (s & 0x7F);
+     b.x |= uint(data_a[ibi].lut[ix.x]) << 7;
+     b.y |= uint(data_a[ibi].lut[ix.y]) << 7;
+     b.z |= uint(data_a[ibi].lut[ix.z]) << 7;
+     b.w |= uint(data_a[ibi].lut[ix.w]) << 7;
+-    if (data_a_packed32[ibi].epos != 0xFFFFFFFF) {
++    if (!q12h_no_except(ibi)) {
+         b.x = q12h_except(ibi, iqs,     b.x);
+         b.y = q12h_except(ibi, iqs + 1, b.y);
+         b.z = q12h_except(ibi, iqs + 2, b.z);
+@@ -638,15 +641,7 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+     return vec4(uintBitsToFloat(b.x << 16), uintBitsToFloat(b.y << 16),
+                 uintBitsToFloat(b.z << 16), uintBitsToFloat(b.w << 16));
+ }
+-// In shift mode the block's 2^(base-134) comes out here and mul_mat_vec applies it
+-// once per 8 weights - which never cross a block - after the dot product. Scaling
+-// by a power of two is exact and commutes with rounding, so pulling it out of the
+-// inner loop keeps the result bit-identical to multiplying each weight by it.
+ vec2 get_dm(uint ib, uint a_offset) {
+-    const uint ibi = a_offset + ib;
+-    if (q12h_is_shift(ibi)) {
+-        return vec2(uintBitsToFloat((uint(data_a[ibi].lut[1]) - 7) << 23), 0.0);
+-    }
+     return vec2(1.0, 0.0);
+ }
+ #endif
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q12h.comp b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q12h.comp
+index 49df3305c..3360236ce 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q12h.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q12h.comp
+@@ -34,8 +34,7 @@ void main() {
+ 
+         const uint b_idx = ib * QUANT_K + j;
+ 
+-        // get_dm carries the 2^(base-134) scale in shift-offset mode, and 1.0 in LUT mode
+-        const vec4 v = dequantize4(ib, j, 0) * get_dm(ib, 0).x;
++        const vec4 v = dequantize4(ib, j, 0);
+ 
+         data_b[b_idx    ] = D_TYPE(v.x);
+         data_b[b_idx + 1] = D_TYPE(v.y);
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/types.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/types.glsl
+index 5fb2edfcf..8d0e3b424 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/types.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/types.glsl
+@@ -1872,8 +1872,8 @@ struct block_nvfp4_packed32
+ 
+ // Q12H: lossless 12.875-bit storage for bf16 weights. 256 weights / 412 bytes.
+ // lut[16]  - the block's 16 most frequent bf16 exponent bytes
+-// epos[4]  - exception positions (0..255), 0xFF = empty slot (and all later slots empty)
+-// eval[4]  - exception values, raw bf16 bit patterns
++// epos[4]  - exception positions (0..255, every value legal; no marker lives here)
++// eval[4]  - exception values, raw bf16 bit patterns; 0xFFFF (a NaN) = empty slot, and all later slots empty
+ // nib[128] - 4-bit lut indices, two per byte, EVEN index in the LOW nibble
+ // sm[256]  - sign(1) << 7 | mantissa(7)
+ #define QUANT_K_Q12H 256
+-- 
+2.55.0.windows.3
+
