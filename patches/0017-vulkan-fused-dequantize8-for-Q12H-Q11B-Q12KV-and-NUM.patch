@@ -1,0 +1,324 @@
+From b327705e1d1ac0c210c9ef501a12e9534c39c022 Mon Sep 17 00:00:00 2001
+From: wcarsond <46650893+wcarsond@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:25:45 -0500
+Subject: [PATCH 17/18] vulkan: fused dequantize8 for Q12H/Q11B/Q12KV and
+ NUM_COLS hoist for K_PER_ITER==8
+
+---
+ .../vulkan-shaders/dequant_funcs.glsl         | 133 +++++++++++++++++-
+ .../vulkan-shaders/dequant_q11b.comp          |  25 ++--
+ .../vulkan-shaders/dequant_q12h.comp          |  25 ++--
+ .../vulkan-shaders/mul_mat_vec.comp           |  41 +++++-
+ 4 files changed, 198 insertions(+), 26 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl
+index 4e046092d..738d5d4a6 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl
+@@ -641,6 +641,48 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+     return vec4(uintBitsToFloat(b.x << 16), uintBitsToFloat(b.y << 16),
+                 uintBitsToFloat(b.z << 16), uintBitsToFloat(b.w << 16));
+ }
++// iqs must be a multiple of 8: one 32-bit nibble load, two 32-bit sm loads, and one
++// lut01 mode check cover all 8 weights in a single pass.
++void dequantize8(uint ib, uint iqs, uint a_offset, out vec4 v0, out vec4 v1) {
++    const uint  ibi   = a_offset + ib;
++    const uint  w     = iqs >> 2u;
++    const uint  sm4_0 = data_a_packed32[ibi].sm[w];
++    const uint  sm4_1 = data_a_packed32[ibi].sm[w + 1u];
++    const uint  nb4   = data_a_packed32[ibi].nib[iqs >> 3u];
++    const uvec4 s0    = uvec4(sm4_0, sm4_0 >> 8u, sm4_0 >> 16u, sm4_0 >> 24u) & 0xFFu;
++    const uvec4 s1    = uvec4(sm4_1, sm4_1 >> 8u, sm4_1 >> 16u, sm4_1 >> 24u) & 0xFFu;
++    const uvec4 ix0   = uvec4(nb4,        nb4 >>  4u, nb4 >>  8u, nb4 >> 12u) & 0xFu;
++    const uvec4 ix1   = uvec4(nb4 >> 16u, nb4 >> 20u, nb4 >> 24u, nb4 >> 28u) & 0xFu;
++    const uint  lut01 = uint(data_a_packed16[ibi].lut[0]);
++    if ((lut01 & 0xFFu) == 0xFFu) {
++        const uint emin = lut01 >> 8u;
++        v0 = uintBitsToFloat(((s0 & 0x80u) << 24u) | ((emin + ix0) << 23u) | ((s0 & 0x7Fu) << 16u));
++        v1 = uintBitsToFloat(((s1 & 0x80u) << 24u) | ((emin + ix1) << 23u) | ((s1 & 0x7Fu) << 16u));
++        return;
++    }
++    uvec4 b0 = ((s0 & 0x80u) << 8u) | (s0 & 0x7Fu);
++    b0.x |= uint(data_a[ibi].lut[ix0.x]) << 7u;
++    b0.y |= uint(data_a[ibi].lut[ix0.y]) << 7u;
++    b0.z |= uint(data_a[ibi].lut[ix0.z]) << 7u;
++    b0.w |= uint(data_a[ibi].lut[ix0.w]) << 7u;
++    uvec4 b1 = ((s1 & 0x80u) << 8u) | (s1 & 0x7Fu);
++    b1.x |= uint(data_a[ibi].lut[ix1.x]) << 7u;
++    b1.y |= uint(data_a[ibi].lut[ix1.y]) << 7u;
++    b1.z |= uint(data_a[ibi].lut[ix1.z]) << 7u;
++    b1.w |= uint(data_a[ibi].lut[ix1.w]) << 7u;
++    if (!q12h_no_except(ibi)) {
++        b0.x = q12h_except(ibi, iqs + 0u, b0.x);
++        b0.y = q12h_except(ibi, iqs + 1u, b0.y);
++        b0.z = q12h_except(ibi, iqs + 2u, b0.z);
++        b0.w = q12h_except(ibi, iqs + 3u, b0.w);
++        b1.x = q12h_except(ibi, iqs + 4u, b1.x);
++        b1.y = q12h_except(ibi, iqs + 5u, b1.y);
++        b1.z = q12h_except(ibi, iqs + 6u, b1.z);
++        b1.w = q12h_except(ibi, iqs + 7u, b1.w);
++    }
++    v0 = uintBitsToFloat(b0 << 16u);
++    v1 = uintBitsToFloat(b1 << 16u);
++}
+ vec2 get_dm(uint ib, uint a_offset) {
+     return vec2(1.0, 0.0);
+ }
+@@ -715,6 +757,48 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+     const uvec4 s   = uvec4(sm4, sm4 >> 8u, sm4 >> 16u, sm4 >> 24u) & 0xFFu;
+     return uintBitsToFloat(((s & 0x80u) << 24u) | (exps << 23u) | ((s & 0x7Fu) << 16u));
+ }
++// iqs must be a multiple of 8: all 8 weights live in the same 32-weight bitplane group g,
++// so p0/p1/p2/hdr0 are loaded once instead of twice and escape rank uses one bitCount.
++void dequantize8(uint ib, uint iqs, uint a_offset, out vec4 v0, out vec4 v1) {
++    const uint  ibi   = a_offset + ib;
++    const uint  g     = iqs >> 5u;
++    const uint  lane  = iqs & 31u;
++    const uint  p0    = data_a_packed32[ibi].bp[3u * g + 0u];
++    const uint  p1    = data_a_packed32[ibi].bp[3u * g + 1u];
++    const uint  p2    = data_a_packed32[ibi].bp[3u * g + 2u];
++    const uint  b0    = (p0 >> lane) & 0xFFu;
++    const uint  b1    = (p1 >> lane) & 0xFFu;
++    const uint  b2    = (p2 >> lane) & 0xFFu;
++    const uvec4 s4    = uvec4(0u, 1u, 2u, 3u);
++    const uvec4 c0    = ((uvec4(b0) >> s4) & 1u) | (((uvec4(b1) >> s4) & 1u) << 1u) | (((uvec4(b2) >> s4) & 1u) << 2u);
++    const uvec4 c1    = ((uvec4(b0 >> 4u) >> s4) & 1u) | (((uvec4(b1 >> 4u) >> s4) & 1u) << 1u) | (((uvec4(b2 >> 4u) >> s4) & 1u) << 2u);
++    const uint  hdr0  = data_a_packed32[ibi].hdr[0];
++    const uint  e_top = hdr0 & 0xFFu;
++    uvec4 exps0       = uvec4(e_top) - c0;
++    uvec4 exps1       = uvec4(e_top) - c1;
++
++    const uint esc8 = b0 & b1 & b2;
++    if (esc8 != 0u) {
++        const uint esc32 = p0 & p1 & p2;
++        int rank = data_a_packed32[ibi].pool_off + int(q11b_prefix_esc(ibi, g, hdr0)) + bitCount(esc32 & ((1u << lane) - 1u));
++        if ((esc8 &   1u) != 0u) exps0.x = q11b_fetch_esc(ibi, rank++);
++        if ((esc8 &   2u) != 0u) exps0.y = q11b_fetch_esc(ibi, rank++);
++        if ((esc8 &   4u) != 0u) exps0.z = q11b_fetch_esc(ibi, rank++);
++        if ((esc8 &   8u) != 0u) exps0.w = q11b_fetch_esc(ibi, rank++);
++        if ((esc8 &  16u) != 0u) exps1.x = q11b_fetch_esc(ibi, rank++);
++        if ((esc8 &  32u) != 0u) exps1.y = q11b_fetch_esc(ibi, rank++);
++        if ((esc8 &  64u) != 0u) exps1.z = q11b_fetch_esc(ibi, rank++);
++        if ((esc8 & 128u) != 0u) exps1.w = q11b_fetch_esc(ibi, rank++);
++    }
++
++    const uint  w     = iqs >> 2u;
++    const uint  sm4_0 = data_a_packed32[ibi].sm[w];
++    const uint  sm4_1 = data_a_packed32[ibi].sm[w + 1u];
++    const uvec4 sm0   = uvec4(sm4_0, sm4_0 >> 8u, sm4_0 >> 16u, sm4_0 >> 24u) & 0xFFu;
++    const uvec4 sm1   = uvec4(sm4_1, sm4_1 >> 8u, sm4_1 >> 16u, sm4_1 >> 24u) & 0xFFu;
++    v0 = uintBitsToFloat(((sm0 & 0x80u) << 24u) | (exps0 << 23u) | ((sm0 & 0x7Fu) << 16u));
++    v1 = uintBitsToFloat(((sm1 & 0x80u) << 24u) | (exps1 << 23u) | ((sm1 & 0x7Fu) << 16u));
++}
+ vec2 get_dm(uint ib, uint a_offset) {
+     return vec2(1.0, 0.0);
+ }
+@@ -768,16 +852,57 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+     const uvec4 c   = uvec4(nib4, nib4 >> 4u, nib4 >> 8u, nib4 >> 12u) & 0xFu;
+     uvec4 exps      = mix(uvec4(hdr & 0xFFu) - c, uvec4(0u), equal(c, uvec4(14u)));
+     if (any(equal(c, uvec4(15u)))) {
+-        if (c.x == 15u) exps.x = q12kv_esc_exp(ibi, iqs + 0u, hdr);
+-        if (c.y == 15u) exps.y = q12kv_esc_exp(ibi, iqs + 1u, hdr);
+-        if (c.z == 15u) exps.z = q12kv_esc_exp(ibi, iqs + 2u, hdr);
+-        if (c.w == 15u) exps.w = q12kv_esc_exp(ibi, iqs + 3u, hdr);
++        const uint u = w >> 1u;
++        uint rank = 0u;
++        if (u > 0u) rank += uint(bitCount(q12kv_esc8_mask(data_a_packed32[ibi].qs[0])));
++        if (u > 1u) rank += uint(bitCount(q12kv_esc8_mask(data_a_packed32[ibi].qs[1])));
++        if (u > 2u) rank += uint(bitCount(q12kv_esc8_mask(data_a_packed32[ibi].qs[2])));
++        if ((w & 1u) != 0u) rank += uint(bitCount(q12kv_esc8_mask(qw) & 0x0000FFFFu));
++        if (c.x == 15u) { exps.x = (hdr >> (8u * (min(rank, 2u) + 1u))) & 0xFFu; rank++; }
++        if (c.y == 15u) { exps.y = (hdr >> (8u * (min(rank, 2u) + 1u))) & 0xFFu; rank++; }
++        if (c.z == 15u) { exps.z = (hdr >> (8u * (min(rank, 2u) + 1u))) & 0xFFu; rank++; }
++        if (c.w == 15u) { exps.w = (hdr >> (8u * (min(rank, 2u) + 1u))) & 0xFFu; rank++; }
+     }
+     const uint sm4  = data_a_packed32[ibi].sm[w];
+     const uvec4 s   = uvec4(sm4, sm4 >> 8u, sm4 >> 16u, sm4 >> 24u) & 0xFFu;
+     const uvec4 m   = mix(s & 0x7Fu, uvec4(0u), equal(exps, uvec4(0u)));
+     return uintBitsToFloat(((s & 0x80u) << 24u) | (exps << 23u) | (m << 16u));
+ }
++void dequantize8(uint ib, uint iqs, uint a_offset, out vec4 v0, out vec4 v1) {
++    const uint  ibi    = a_offset + ib;
++    const uint  hdr    = data_a_packed32[ibi].hdr;
++    const uint  u      = iqs >> 3u;
++    const uint  qw     = data_a_packed32[ibi].qs[u];
++    const uvec4 c0     = uvec4(qw,        qw >>  4u, qw >>  8u, qw >> 12u) & 0xFu;
++    const uvec4 c1     = uvec4(qw >> 16u, qw >> 20u, qw >> 24u, qw >> 28u) & 0xFu;
++    const uint  e_base = hdr & 0xFFu;
++    uvec4 exps0        = mix(uvec4(e_base) - c0, uvec4(0u), equal(c0, uvec4(14u)));
++    uvec4 exps1        = mix(uvec4(e_base) - c1, uvec4(0u), equal(c1, uvec4(14u)));
++    const uint  em     = q12kv_esc8_mask(qw);
++    if (em != 0u) {
++        uint rank = 0u;
++        if (u > 0u) rank += uint(bitCount(q12kv_esc8_mask(data_a_packed32[ibi].qs[0])));
++        if (u > 1u) rank += uint(bitCount(q12kv_esc8_mask(data_a_packed32[ibi].qs[1])));
++        if (u > 2u) rank += uint(bitCount(q12kv_esc8_mask(data_a_packed32[ibi].qs[2])));
++        if (c0.x == 15u) { exps0.x = (hdr >> (8u * (min(rank, 2u) + 1u))) & 0xFFu; rank++; }
++        if (c0.y == 15u) { exps0.y = (hdr >> (8u * (min(rank, 2u) + 1u))) & 0xFFu; rank++; }
++        if (c0.z == 15u) { exps0.z = (hdr >> (8u * (min(rank, 2u) + 1u))) & 0xFFu; rank++; }
++        if (c0.w == 15u) { exps0.w = (hdr >> (8u * (min(rank, 2u) + 1u))) & 0xFFu; rank++; }
++        if (c1.x == 15u) { exps1.x = (hdr >> (8u * (min(rank, 2u) + 1u))) & 0xFFu; rank++; }
++        if (c1.y == 15u) { exps1.y = (hdr >> (8u * (min(rank, 2u) + 1u))) & 0xFFu; rank++; }
++        if (c1.z == 15u) { exps1.z = (hdr >> (8u * (min(rank, 2u) + 1u))) & 0xFFu; rank++; }
++        if (c1.w == 15u) { exps1.w = (hdr >> (8u * (min(rank, 2u) + 1u))) & 0xFFu; rank++; }
++    }
++    const uint  w     = iqs >> 2u;
++    const uint  sm4_0 = data_a_packed32[ibi].sm[w];
++    const uint  sm4_1 = data_a_packed32[ibi].sm[w + 1u];
++    const uvec4 s0    = uvec4(sm4_0, sm4_0 >> 8u, sm4_0 >> 16u, sm4_0 >> 24u) & 0xFFu;
++    const uvec4 s1    = uvec4(sm4_1, sm4_1 >> 8u, sm4_1 >> 16u, sm4_1 >> 24u) & 0xFFu;
++    const uvec4 m0    = mix(s0 & 0x7Fu, uvec4(0u), equal(exps0, uvec4(0u)));
++    const uvec4 m1    = mix(s1 & 0x7Fu, uvec4(0u), equal(exps1, uvec4(0u)));
++    v0 = uintBitsToFloat(((s0 & 0x80u) << 24u) | (exps0 << 23u) | (m0 << 16u));
++    v1 = uintBitsToFloat(((s1 & 0x80u) << 24u) | (exps1 << 23u) | (m1 << 16u));
++}
+ vec2 get_dm(uint ib, uint a_offset) {
+     return vec2(1.0, 0.0);
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q11b.comp b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q11b.comp
+index 9d56f444b..1c9e57119 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q11b.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q11b.comp
+@@ -14,23 +14,28 @@ layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
+ #define BLOCKS_PER_WG 32
+ 
+ void main() {
+-    const uint tid     = gl_LocalInvocationID.x % 64;
+-    const uint sub     = gl_LocalInvocationID.x / 64;
++    const uint tid     = gl_LocalInvocationID.x % 32;
++    const uint sub     = gl_LocalInvocationID.x / 32;
+     const uint nblocks = p.nel / QUANT_K;
+-    const uint j       = 4 * tid;
++    const uint j       = 8 * tid;
+ 
+-    [[unroll]] for (uint k = 0; k < BLOCKS_PER_WG; k += 4) {
++    [[unroll]] for (uint k = 0; k < BLOCKS_PER_WG; k += 8) {
+         const uint ib = gl_WorkGroupID.x * BLOCKS_PER_WG + k + sub;
+         if (ib >= nblocks) {
+             return;
+         }
+ 
+         const uint b_idx = ib * QUANT_K + j;
+-        const vec4 v = dequantize4(ib, j, 0);
+-
+-        data_b[b_idx    ] = D_TYPE(v.x);
+-        data_b[b_idx + 1] = D_TYPE(v.y);
+-        data_b[b_idx + 2] = D_TYPE(v.z);
+-        data_b[b_idx + 3] = D_TYPE(v.w);
++        vec4 v0, v1;
++        dequantize8(ib, j, 0, v0, v1);
++
++        data_b[b_idx    ] = D_TYPE(v0.x);
++        data_b[b_idx + 1] = D_TYPE(v0.y);
++        data_b[b_idx + 2] = D_TYPE(v0.z);
++        data_b[b_idx + 3] = D_TYPE(v0.w);
++        data_b[b_idx + 4] = D_TYPE(v1.x);
++        data_b[b_idx + 5] = D_TYPE(v1.y);
++        data_b[b_idx + 6] = D_TYPE(v1.z);
++        data_b[b_idx + 7] = D_TYPE(v1.w);
+     }
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q12h.comp b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q12h.comp
+index 3360236ce..86f93b9d6 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q12h.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q12h.comp
+@@ -21,12 +21,12 @@ layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
+ #define BLOCKS_PER_WG 32
+ 
+ void main() {
+-    const uint tid     = gl_LocalInvocationID.x % 64;
+-    const uint sub     = gl_LocalInvocationID.x / 64;   // which of the 4 concurrent blocks
++    const uint tid     = gl_LocalInvocationID.x % 32;
++    const uint sub     = gl_LocalInvocationID.x / 32;   // 8 concurrent blocks (32 threads x 8 weights = 256)
+     const uint nblocks = p.nel / QUANT_K;
+-    const uint j       = 4 * tid;
++    const uint j       = 8 * tid;
+ 
+-    [[unroll]] for (uint k = 0; k < BLOCKS_PER_WG; k += 4) {
++    [[unroll]] for (uint k = 0; k < BLOCKS_PER_WG; k += 8) {
+         const uint ib = gl_WorkGroupID.x * BLOCKS_PER_WG + k + sub;
+         if (ib >= nblocks) {
+             return;
+@@ -34,11 +34,16 @@ void main() {
+ 
+         const uint b_idx = ib * QUANT_K + j;
+ 
+-        const vec4 v = dequantize4(ib, j, 0);
+-
+-        data_b[b_idx    ] = D_TYPE(v.x);
+-        data_b[b_idx + 1] = D_TYPE(v.y);
+-        data_b[b_idx + 2] = D_TYPE(v.z);
+-        data_b[b_idx + 3] = D_TYPE(v.w);
++        vec4 v0, v1;
++        dequantize8(ib, j, 0, v0, v1);
++
++        data_b[b_idx    ] = D_TYPE(v0.x);
++        data_b[b_idx + 1] = D_TYPE(v0.y);
++        data_b[b_idx + 2] = D_TYPE(v0.z);
++        data_b[b_idx + 3] = D_TYPE(v0.w);
++        data_b[b_idx + 4] = D_TYPE(v1.x);
++        data_b[b_idx + 5] = D_TYPE(v1.y);
++        data_b[b_idx + 6] = D_TYPE(v1.z);
++        data_b[b_idx + 7] = D_TYPE(v1.w);
+     }
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp
+index d0cb24cf1..8901c3e24 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp
+@@ -65,13 +65,50 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
+         const uint ib = (ibi + col)/QUANT_K;
+         ibi += p.ncols;
+ 
+-        const vec4 v  = dequantize4(ib, iqs, a_offset);
+-        const vec4 v2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
++        vec4 v, v2;
++        dequantize8(ib, iqs, a_offset, v, v2);
+ 
+         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+             temp[j][n] += dot(bv0_arr[j], v) + dot(bv1_arr[j], v2);
+         }
+     }
++#elif K_PER_ITER == 8
++    // Decode each weight row once and reuse across all NUM_COLS columns (same pattern as
++    // mul_mat_vec_q4_k.comp / q6_k.comp — zero extra register array so it scales to NUM_COLS=32).
++    const uint col  = i*BLOCK_SIZE + K_PER_ITER*tid;
++    const uint iqs  = (col%QUANT_K)/QUANT_R; // quant index
++    const uint iybs = col - col%QUANT_K; // y block start index
++
++    uint ibi = first_row*p.ncols;
++    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
++        const uint ib = (ibi + col)/QUANT_K; // block index
++        ibi += p.ncols;
++
++        vec4 v  = dequantize4(ib, iqs, a_offset);
++        vec4 v2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
++
++        const vec2 dm = get_dm(ib, a_offset);
++        if (dm.y != 0) { // quant has min component
++            v  = v  * dm.x + dm.y;
++            v2 = v2 * dm.x + dm.y;
++        }
++
++        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++#if QUANT_R == 2
++            const vec4 bv02 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4]);
++            const vec4 bv13 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs + y_offset) / 4]);
++            const vec4 bv0 = vec4(bv02.x, bv13.x, bv02.y, bv13.y);
++            const vec4 bv1 = vec4(bv02.z, bv13.z, bv02.w, bv13.w);
++#else
++            const vec4 bv0 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4]);
++            const vec4 bv1 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4 + 1]);
++#endif
++            FLOAT_TYPE rowtmp = dot(bv0, v) + dot(bv1, v2);
++            if (dm.y == 0)
++                rowtmp *= dm.x;
++            temp[j][n] += rowtmp;
++        }
++    }
+ #else
+     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+         const uint col = i*BLOCK_SIZE + K_PER_ITER*tid;
+-- 
+2.55.0.windows.3
+
