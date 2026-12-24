@@ -1,0 +1,41 @@
+From 1e27a52838b3983911b7d21dcb9943432f048677 Mon Sep 17 00:00:00 2001
+From: wcarsond <46650893+wcarsond@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:30:32 -0500
+Subject: [PATCH 18/18] vulkan: inline ggml_vk_add in two-device all-reduce to
+ coalesce command buffers
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 17 ++++++++++++-----
+ 1 file changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index c71cd44bd..aa702aceb 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -17021,11 +17021,18 @@ static bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor *
+         node_add->flags    |= GGML_TENSOR_FLAG_COMPUTE;
+         ggml_backend_view_init(node_add);
+ 
+-        cc->graph[j]->nodes[0] = node_add;
+-        cc->graph[j]->n_nodes  = 1;
+-        if (ggml_backend_graph_compute_async(cc->backends[j], cc->graph[j]) != GGML_STATUS_SUCCESS) {
+-            GGML_ABORT("%s: add on device %d failed", __func__, j); // half done: falling back would add twice
+-        }
++        // Dispatch the in-place add directly into the open subctx (leaving compute_ctx open so
++        // the next layer's subgraph coalesces into the same command buffer instead of paying a
++        // separate vkQueueSubmit + graph-fusion pass per all-reduce).
++        const bool old_add_rms = ctx[j]->do_add_rms_partials;
++        const int  old_fused   = ctx[j]->num_additional_fused_ops;
++        ctx[j]->do_add_rms_partials      = false;
++        ctx[j]->num_additional_fused_ops = 0;
++        ggml_vk_add(ctx[j], subctx, t[j], node_tmp, node_add);
++        ggml_vk_sync_buffers(ctx[j], subctx);
++        ctx[j]->do_add_rms_partials      = old_add_rms;
++        ctx[j]->num_additional_fused_ops = old_fused;
++        ctx[j]->submit_pending           = true;
+     }
+     return true;
+ }
+-- 
+2.55.0.windows.3
+
